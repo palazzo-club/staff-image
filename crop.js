@@ -1,6 +1,234 @@
-const $=id=>document.getElementById(id),c=$('c'),g=c.getContext('2d'),z=$('zoom'),note=$('note'),file=$('file');let im,x,y,s,base,drag,manual=false,name;
-function draw(ctx=g){ctx.fillStyle='white';ctx.fillRect(0,0,1370,2000);ctx.imageSmoothingQuality='high';if(im){ctx.save();ctx.translate(685,335);ctx.rotate(+$('angle').value*Math.PI/180);ctx.translate(-685,-335);ctx.drawImage(im,x,y,im.width*s,im.height*s);ctx.restore()}if(ctx!==g||!$('guide').checked)return;ctx.strokeStyle='#e7ae2c';ctx.lineWidth=6;for(let [w,h] of [[313,287.5],[365,335]]){ctx.beginPath();ctx.ellipse(685,335,w,h,0,0,7);ctx.stroke()}ctx.strokeStyle='#db543bcc';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(685,0);ctx.lineTo(685,2000);ctx.moveTo(320,335);ctx.lineTo(1050,335);ctx.stroke();if(!im){ctx.fillStyle='#e1e9e4';ctx.beginPath();ctx.ellipse(685,335,200,272,0,0,7);ctx.fill();ctx.beginPath();ctx.roundRect(205,690,960,1580,340);ctx.fill()}}
-function mode(m){manual=m;$('manual').setAttribute('aria-pressed',m);c.style.cursor=m?'move':'default';if(m)note.textContent='Drag the portrait and adjust zoom. Check the bottom edge before saving.'}
-function align(){let t=document.createElement('canvas'),h=800,w=Math.max(1,Math.round(im.width*h/im.height));t.width=w;t.height=h;let b=t.getContext('2d');b.drawImage(im,0,0,w,h);let a=b.getImageData(0,0,w,h).data,rows=[];for(let j=0;j<h;j++){let l=w,r=-1,n=0;for(let i=0;i<w;i++){let k=4*(j*w+i);if(a[k+3]>115&&Math.min(a[k],a[k+1],a[k+2])<243){l=Math.min(l,i);r=i;n++}}rows.push({l,r,n})}let top=rows.findIndex(v=>v.n>Math.max(5,w*.025)),span=h-top,band=rows.slice(top+Math.floor(.088*span),top+Math.floor(.128*span)).filter(v=>v.n>5),median=f=>band.map(f).sort((a,b)=>a-b)[band.length>>1],width=median(v=>v.r-v.l+1),mid=median(v=>(v.l+v.r)/2),bad=top<0||!width||width>w*.94||span<50;let scale=bad?Math.min(1370/w,2000/h):Math.max(575/Math.min(width*1.44,span*.285),1956/span);s=base=scale*h/im.height;x=685-(bad?w/2:mid)*scale;y=bad?(2000-h*scale)/2:48-top*scale;z.value=0;mode(bad);note.textContent=bad?'Could not isolate the head. Use manual crop or upload a transparent cutout.':'Estimated from the head outline. Check the eyes and chin, then fine-tune if needed.';draw()}
-async function openPhoto(f){if(!f)return;try{let pic=await createImageBitmap(f);if(im)im.close();im=pic;$('angle').value=0;$('degrees').value='0.0°';$('angle').disabled=$('zero').disabled=false;name=f.name.replace(/\.[^.]+$/,'');for(let i of ['manual','auto','save','zoom'])$(i).disabled=false;align()}catch{note.textContent='Cannot read this photo. Try a PNG or JPG.'}}
-$('angle').oninput=()=>{let v=+$('angle').value;$('degrees').value=(v>0?'+':'')+v.toFixed(1)+'°';mode(true);note.textContent='Level the eyes against the horizontal line. Zoom in if rotation exposes a blank edge.';draw()};$('zero').onclick=()=>{$('angle').value=0;$('angle').oninput()};$('pick').onclick=()=>file.click();file.onchange=()=>{openPhoto(file.files[0]);file.value=''};window.ondragover=e=>e.preventDefault();window.ondrop=e=>{e.preventDefault();openPhoto(e.dataTransfer.files[0])};$('auto').onclick=align;$('guide').onchange=()=>draw();$('manual').onclick=()=>mode(true);c.onpointerdown=e=>{if(!manual)return;c.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,x,y]};c.onpointermove=e=>{if(!drag)return;let r=1370/c.getBoundingClientRect().width;let v=+$('angle').value*Math.PI/180,dx=(e.clientX-drag[0])*r,dy=(e.clientY-drag[1])*r;x=drag[2]+dx*Math.cos(v)+dy*Math.sin(v);y=drag[3]+dy*Math.cos(v)-dx*Math.sin(v);draw()};c.onlostpointercapture=()=>drag=null;z.oninput=()=>{mode(true);let ns=base*2**(z.value/100);x=685+(x-685)*ns/s;y=335+(y-335)*ns/s;s=ns;draw()};$('save').onclick=()=>{let out=document.createElement('canvas');out.width=1370;out.height=2000;draw(out.getContext('2d'));let data=Uint8Array.from(atob(out.toDataURL('image/jpeg',.98).split(',')[1]),v=>v.charCodeAt(0));if(data[3]===224&&String.fromCharCode(...data.slice(6,10))==='JFIF')data.set([1,0,72,0,72],13);else data=new Uint8Array([255,216,255,224,0,16,74,70,73,70,0,1,1,1,0,72,0,72,0,0,...data.slice(2)]);let link=document.createElement('a');link.download=name+'-aligned.jpg';link.href=URL.createObjectURL(new Blob([data],{type:'image/jpeg'}));link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000)};draw()
+/* Palazzo portrait alignment – drop-in replacement for the existing index.html.
+   All portrait pixels are processed locally; only the model/runtime are downloaded. */
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const c = $('c'), ctx = c.getContext('2d');
+  const W = c.width, H = c.height;
+  const ui = Object.fromEntries(['file','pick','auto','manual','zoom','angle','degrees','zero','guide','note','save'].map(id => [id,$(id)]));
+  const target = { eyesX: .5, eyesY: .195, chinY: .355 };
+  const cdn = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21';
+  const modelURL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const rad = d => d * Math.PI / 180;
+  const rotate = (p, a) => ({x: p.x * Math.cos(a) - p.y * Math.sin(a), y: p.x * Math.sin(a) + p.y * Math.cos(a)});
+  const midpoint = (a,b) => ({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
+  const note = s => { ui.note.textContent = s; };
+  const defaultNote = 'Import a portrait for automatic alignment. The guide is not included in the exported JPG.';
+  let image = null, filename = 'portrait', version = 0, operation = 0;
+  let pose = { x:W/2, y:H/2, scale:1, angle:0 }, baseScale = 1;
+  let mode = 'manual', busy = false, modelPromise = null, drag = null;
+  let foundFace = null;
+  const controls = [ui.manual, ui.zoom, ui.angle, ui.zero, ui.save];
+  function sync() {
+    controls.forEach(el => { el.disabled = !image; });
+    ui.auto.disabled = !image || busy;
+    ui.auto.textContent = busy ? 'Aligning…' : 'Auto align';
+    ui.auto.setAttribute('aria-pressed', String(mode === 'auto' && !busy));
+    ui.manual.setAttribute('aria-pressed', String(mode === 'manual'));
+    ui.degrees.textContent = pose.angle.toFixed(1) + '°';
+    ui.angle.value = String(pose.angle);
+    ui.zoom.value = String(clamp(Math.round(100 * Math.log2(pose.scale / baseScale)), -200, 300));
+    c.style.cursor = image ? (drag ? 'grabbing' : 'grab') : 'default';
+  }
+  function drawTo(g, showGuide) {
+    g.save();
+    g.setTransform(1,0,0,1,0,0);
+    g.fillStyle = '#FFFFFF';
+    g.fillRect(0,0,W,H);
+    if (image) {
+      g.save();
+      g.translate(pose.x,pose.y);
+      g.rotate(rad(pose.angle));
+      g.scale(pose.scale,pose.scale);
+      g.imageSmoothingEnabled = true;
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(image,-image.naturalWidth/2,-image.naturalHeight/2);
+      g.restore();
+    }
+    if (showGuide) {
+      g.strokeStyle = '#d5aa39';
+      g.lineWidth = 5;
+      for (const [rx,ry] of [[.267,.167],[.230,.145]]) {
+        g.beginPath();
+        g.ellipse(W*.5,H*.167,W*rx,H*ry,0,0,Math.PI*2);
+        g.stroke();
+      }
+      g.strokeStyle = 'rgba(182,82,59,.75)';
+      g.lineWidth = 2.5;
+      g.beginPath();
+      g.moveTo(W/2,0);g.lineTo(W/2,H);
+      g.moveTo(W*.233,H*.167);g.lineTo(W*.767,H*.167);
+      g.stroke();
+    }
+    g.restore();
+  }
+  function render(){ drawTo(ctx,ui.guide.checked); sync(); }
+  function manual() {
+    if (busy) { ++operation; busy = false; }
+    if (mode !== 'manual') note('Manual adjustment. Drag the portrait or use Zoom and Rotate. Auto align restores the standard framing.');
+    mode = 'manual';
+  }
+  function resetFit() {
+    baseScale = Math.max(W/image.naturalWidth,H/image.naturalHeight);
+    pose = {x:W/2,y:H/2,scale:baseScale,angle:0};
+    mode = 'manual';
+  }
+  async function loadModel() {
+    if (!modelPromise) {
+      modelPromise = (async () => {
+        const {FaceLandmarker,FilesetResolver} = await import(cdn + '/vision_bundle.mjs');
+        const fileset = await FilesetResolver.forVisionTasks(cdn + '/wasm');
+        const options = {runningMode:'IMAGE',numFaces:2,minFaceDetectionConfidence:.5,minFacePresenceConfidence:.5};
+        try {
+          return await FaceLandmarker.createFromOptions(fileset,{...options,baseOptions:{modelAssetPath:modelURL,delegate:'CPU'}});
+        } catch (err) {
+          console.warn('CPU model initialization failed:',err);
+          return await FaceLandmarker.createFromOptions(fileset,{...options,baseOptions:{modelAssetPath:modelURL,delegate:'GPU'}});
+        }
+      })().catch(err => {modelPromise = null; throw err;});
+    }
+    return modelPromise;
+  }
+  function alignment(points, iw, ih) {
+    const at = i => ({x:points[i].x*iw,y:points[i].y*ih});
+    const left = points[468] ? at(468) : midpoint(at(33),at(133));
+    const right = points[473] ? at(473) : midpoint(at(362),at(263));
+    const eyes = midpoint(left,right);
+    const chin = at(152);
+    const forehead = at(10);
+    const rawAngle = -Math.atan2(right.y-left.y,right.x-left.x)*180/Math.PI;
+    // Keep controls compatible with the existing +/- 15-degree rotation slider.
+    const angle = clamp(rawAngle > 90 ? rawAngle-180 : rawAngle < -90 ? rawAngle+180 : rawAngle,-15,15);
+    const a = rad(angle);
+    const chinRelative = rotate({x:chin.x-eyes.x,y:chin.y-eyes.y},a);
+    if (!Number.isFinite(chinRelative.y) || chinRelative.y < Math.max(5, ih*.008)) throw new Error('Face orientation is unsuitable for automatic framing.');
+    const scale = (target.chinY-target.eyesY)*H/chinRelative.y;
+    const eyeOffset = rotate({x:eyes.x-iw/2,y:eyes.y-ih/2},a);
+    const p = {scale,angle,x:W*target.eyesX-eyeOffset.x*scale,y:H*target.eyesY-eyeOffset.y*scale};
+    // Hair is outside the face mesh: estimate the crown, not a measured hair boundary.
+    const foreheadRelative=rotate({x:forehead.x-eyes.x,y:forehead.y-eyes.y},a);
+    const crownEstimate=H*target.eyesY + foreheadRelative.y*scale*1.7;
+    return {pose:p,crownEstimate,rawAngle};
+  }
+  function outsideSource(x,y) {
+    const p = rotate({x:(x-pose.x)/pose.scale,y:(y-pose.y)/pose.scale},-rad(pose.angle));
+    return Math.abs(p.x)>image.naturalWidth/2+1 || Math.abs(p.y)>image.naturalHeight/2+1;
+  }
+  async function autoAlign() {
+    if (!image) return;
+    const v = version, op=++operation, subject=image;
+    busy=true;mode='auto';sync();
+    note('Loading face detection / aligning portrait… First use may take a moment.');
+    try {
+      let result=foundFace;
+      if (!result) {
+        const detector = await loadModel();
+        if (v!==version || op!==operation) return;
+        // Downscale the analysis input only; output always uses the original image.
+        const sample=document.createElement('canvas');
+        const factor=Math.min(1,1600/Math.max(subject.naturalWidth,subject.naturalHeight));
+        sample.width=Math.max(1,Math.round(subject.naturalWidth*factor));
+        sample.height=Math.max(1,Math.round(subject.naturalHeight*factor));
+        const g=sample.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,sample.width,sample.height);g.drawImage(subject,0,0,sample.width,sample.height);
+        result=detector.detect(sample).faceLandmarks;
+        foundFace=result;
+      }
+      if(v!==version||op!==operation)return;
+      if(!result.length) throw new Error('No face detected. Please use a clear portrait or adjust manually.');
+      if(result.length!==1) throw new Error('More than one face detected. Please import a portrait of one person.');
+      const aligned=alignment(result[0],subject.naturalWidth,subject.naturalHeight);
+      pose=aligned.pose;baseScale=pose.scale;
+      const warning=outsideSource(W*.5,H*.97) || outsideSource(W*.5,H*.01);
+      const crownWarning=aligned.crownEstimate < -H*.02;
+      note('Auto aligned to the Palazzo portrait standard. Review the guide before downloading.'+
+        (warning?' The original image may not cover the full frame; expand it or adjust manually.':'')+
+        (crownWarning?' Check that the top of the hair is not cropped.':''));
+    }catch(err){
+      if(v!==version||op!==operation)return;
+      mode='manual';
+      console.warn('Automatic alignment:',err);
+      note(/face detected|portrait of one|orientation/i.test(err.message||'')?err.message:'Auto alignment is unavailable. Check your internet connection and try again, or use manual crop.');
+    }finally{if(v===version&&op===operation){busy=false;render();}}
+  }
+  async function accept(file) {
+    if(!file)return;
+    if(!/^(image\/(jpeg|png|webp))$/i.test(file.type) && !/\.(jpe?g|png|webp)$/i.test(file.name)){note('Please select a JPG, PNG or WebP image.');return;}
+    const v=++version;++operation;busy=false;foundFace=null;
+    const url=URL.createObjectURL(file), img=new Image();
+    try{
+      img.src=url;await img.decode();
+      if(v!==version)return;
+      if(!img.naturalWidth||!img.naturalHeight)throw Error('Invalid image');
+      image=img;filename=(file.name||'portrait').replace(/\.[^.]+$/,'');
+      resetFit();render();void autoAlign();
+    }catch(err){if(v===version){note('Could not open this image. Try another JPG, PNG or WebP.');render();}}
+    finally{URL.revokeObjectURL(url);}
+  }
+  function anchorTransform(nextScale,nextAngle) {
+    const anchor={x:W*.5,y:H*target.eyesY};
+    const delta=rad(nextAngle-pose.angle), ratio=nextScale/pose.scale;
+    const offset=rotate({x:(pose.x-anchor.x)*ratio,y:(pose.y-anchor.y)*ratio},delta);
+    pose={x:anchor.x+offset.x,y:anchor.y+offset.y,scale:nextScale,angle:nextAngle};
+  }
+  ui.pick.addEventListener('click',()=>ui.file.click());
+  ui.file.addEventListener('change',()=>{void accept(ui.file.files[0]);ui.file.value='';});
+  ['dragover','drop'].forEach(type=>document.addEventListener(type,e=>{
+    if(e.dataTransfer?.types?.includes('Files') || type==='drop')e.preventDefault();
+    if(type==='drop')void accept(e.dataTransfer?.files?.[0]);
+  }));
+  ui.auto.addEventListener('click',()=>void autoAlign());
+  ui.manual.addEventListener('click',()=>{manual();note('Manual crop enabled. Drag the portrait and adjust Zoom or Rotate.');render();});
+  ui.zoom.addEventListener('input',()=>{if(!image)return;manual();anchorTransform(baseScale*2**(Number(ui.zoom.value)/100),pose.angle);render();});
+  ui.angle.addEventListener('input',()=>{if(!image)return;manual();anchorTransform(pose.scale,Number(ui.angle.value));render();});
+  ui.zero.addEventListener('click',()=>{if(!image)return;manual();anchorTransform(pose.scale,0);render();});
+  ui.guide.addEventListener('change',render);
+  c.addEventListener('pointerdown',e=>{
+    if(!image||drag||e.button>0)return;
+    manual();const r=c.getBoundingClientRect();
+    drag={id:e.pointerId,x:e.clientX,y:e.clientY,sx:W/r.width,sy:H/r.height};
+    c.setPointerCapture(e.pointerId);render();
+  });
+  c.addEventListener('pointermove',e=>{
+    if(!drag||e.pointerId!==drag.id)return;
+    pose.x+=(e.clientX-drag.x)*drag.sx;pose.y+=(e.clientY-drag.y)*drag.sy;
+    drag.x=e.clientX;drag.y=e.clientY;render();
+  });
+  function stop(e){if(drag&&e.pointerId===drag.id){drag=null;render();}}
+  c.addEventListener('pointerup',stop);c.addEventListener('pointercancel',stop);c.addEventListener('lostpointercapture',stop);
+  c.addEventListener('wheel',e=>{if(!image)return;e.preventDefault();manual();
+    anchorTransform(clamp(pose.scale*Math.exp(-e.deltaY*.0015),baseScale/4,baseScale*8),pose.angle);render();
+  },{passive:false});
+  // Canvas encoders may default to 96 DPI. Set JPEG JFIF density to 72 PPI.
+  async function with72ppi(blob){
+    const bytes=new Uint8Array(await blob.arrayBuffer());
+    if(bytes[0]===255&&bytes[1]===216){
+      for(let i=2;i+16<bytes.length;){
+        if(bytes[i]!==255)break;
+        const marker=bytes[i+1];if(marker===218||marker===217)break;
+        const length=(bytes[i+2]<<8)|bytes[i+3];if(length<2)break;
+        if(marker===224&&length>=16&&String.fromCharCode(...bytes.slice(i+4,i+9))==='JFIF\0'){
+          bytes[i+11]=1;bytes[i+12]=0;bytes[i+13]=72;bytes[i+14]=0;bytes[i+15]=72;
+          return new Blob([bytes],{type:'image/jpeg'});
+        }
+        i+=2+length;
+      }
+      const jfif=new Uint8Array([255,224,0,16,74,70,73,70,0,1,1,1,0,72,0,72,0,0]);
+      return new Blob([bytes.slice(0,2),jfif,bytes.slice(2)],{type:'image/jpeg'});
+    }return blob;
+  }
+  ui.save.addEventListener('click',()=>{
+    if(!image)return;
+    const output=document.createElement('canvas');output.width=W;output.height=H;
+    drawTo(output.getContext('2d'),false);
+    const name=filename+'_palazzo_id.jpg';
+    output.toBlob(async blob=>{
+      if(!blob){note('Could not export image. Please try again.');return;}
+      try{
+        const url=URL.createObjectURL(await with72ppi(blob));const a=document.createElement('a');
+        a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+      }catch(err){note('Could not save JPG. Please try again.');}
+    },'image/jpeg',.96);
+  });
+  note(defaultNote);render();
+})();
