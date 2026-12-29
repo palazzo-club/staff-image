@@ -15,11 +15,11 @@
   const rotate = (p, a) => ({x: p.x * Math.cos(a) - p.y * Math.sin(a), y: p.x * Math.sin(a) + p.y * Math.cos(a)});
   const midpoint = (a,b) => ({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
   const note = s => { ui.note.textContent = s; };
-  const defaultNote = 'Import a portrait for automatic alignment. The guide is not included in the exported JPG.';
+  const defaultNote = 'V4 · Body-centered alignment. Import a portrait to begin.';
   let image = null, filename = 'portrait', version = 0, operation = 0;
   let pose = { x:W/2, y:H/2, scale:1, angle:0 }, baseScale = 1;
   let mode = 'manual', busy = false, modelPromise = null, drag = null;
-  let foundFace = null, foundBody = null, poseModelPromise = null;
+  let foundFace = null, foundBody = null, foundOutline = null, poseModelPromise = null;
   const controls = [ui.manual, ui.zoom, ui.angle, ui.zero, ui.save];
   function sync() {
     controls.forEach(el => { el.disabled = !image; });
@@ -71,7 +71,7 @@
     mode = 'manual';
   }
   function resetFit() {
-    baseScale = Math.max(W/image.naturalWidth,H/image.naturalHeight);
+    baseScale = Math.min(W/image.naturalWidth,H/image.naturalHeight);
     pose = {x:W/2,y:H/2,scale:baseScale,angle:0};
     mode = 'manual';
   }
@@ -96,7 +96,7 @@
       poseModelPromise = (async () => {
         const {PoseLandmarker,FilesetResolver} = await import(cdn + '/vision_bundle.mjs');
         const fileset = await FilesetResolver.forVisionTasks(cdn + '/wasm');
-        const options = {runningMode:'IMAGE',numPoses:1,minPoseDetectionConfidence:.5,minPosePresenceConfidence:.5,outputSegmentationMasks:false};
+        const options = {runningMode:'IMAGE',numPoses:1,minPoseDetectionConfidence:.5,minPosePresenceConfidence:.5,outputSegmentationMasks:true};
         try {
           return await PoseLandmarker.createFromOptions(fileset,{...options,baseOptions:{modelAssetPath:poseModelURL,delegate:'CPU'}});
         } catch (err) {
@@ -107,77 +107,129 @@
     return poseModelPromise;
   }
 
-  // Pose keypoints: wrists 15/16, pinkies 17/18, indices 19/20, thumbs 21/22.
-  // Only protect hands held in front of the torso. Do not zoom out to fit legs,
-  // hands hanging outside the waist, or elbows (which may crop in the reference).
-  function frontHandBounds(points, iw, ih, eyes, eyeToChin) {
-    if(!points || points.length<23) return null;
-    const usable=(i,min=.35)=>{
+  // Extract a silhouette for geometry ONLY; never apply the mask to the image.
+  // Union the person mask with non-white pixels on clean studio backgrounds
+  // and retain the largest connected component to ignore isolated specks.
+  function readOutline(mask, sample) {
+    const factor=Math.min(1,640/Math.max(sample.width,sample.height));
+    const sw=Math.max(1,Math.round(sample.width*factor)), sh=Math.max(1,Math.round(sample.height*factor));
+    const small=document.createElement('canvas');small.width=sw;small.height=sh;
+    const g=small.getContext('2d',{willReadFrequently:true});g.drawImage(sample,0,0,sw,sh);
+    const rgba=g.getImageData(0,0,sw,sh).data;
+    const isWhite=(i)=>Math.min(rgba[i],rgba[i+1],rgba[i+2])>=235;
+    // Verify white backdrop using the upper corner zones, not the entire border.
+    let count=0,white=0;
+    for(let y=0;y<Math.max(1,Math.round(sh*.13));y+=3){
+      for(let x=0;x<sw;x+=3){
+        if(x>sw*.13&&x<sw*.87)continue;
+        count++;if(isWhite(4*(y*sw+x)))white++;
+      }
+    }
+    const studioWhite=white/Math.max(1,count)>.94;
+    let data=null,mw=0,mh=0;
+    if(mask){try{data=mask.getAsFloat32Array();mw=mask.width;mh=mask.height;}catch(e){console.warn('Mask read unavailable:',e);}}
+    if(!data&&!studioWhite)return null;
+    const active=new Uint8Array(sw*sh);
+    for(let y=0;y<sh;y++)for(let x=0;x<sw;x++){
+      const i=y*sw+x, k=i*4;
+      const mp=data?data[Math.min(mh-1,Math.floor((y+.5)*mh/sh))*mw+Math.min(mw-1,Math.floor((x+.5)*mw/sw))]:0;
+      const dark=Math.min(rgba[k],rgba[k+1],rgba[k+2])<225;
+      const colored=Math.max(rgba[k],rgba[k+1],rgba[k+2])-Math.min(rgba[k],rgba[k+1],rgba[k+2])>20;
+      active[i]=mp>=.22||(studioWhite&&(dark||colored))?1:0;
+    }
+    const q=new Int32Array(active.length),seen=new Uint8Array(active.length);
+    let best=null,bestSize=0;
+    for(let i=0;i<active.length;i++){
+      if(!active[i]||seen[i])continue;
+      let head=0,tail=1;q[0]=i;seen[i]=1;
+      while(head<tail){
+        const p=q[head++],x=p%sw;
+        for(const n of [x>0?p-1:-1,x<sw-1?p+1:-1,p>=sw?p-sw:-1,p<active.length-sw?p+sw:-1]){
+          if(n>=0&&active[n]&&!seen[n]){seen[n]=1;q[tail++]=n;}
+        }
+      }
+      if(tail>bestSize){bestSize=tail;best=q.slice(0,tail);}
+    }
+    if(!best||bestSize<sw*sh*.015)return null;
+    const lo=new Int32Array(sh).fill(sw),hi=new Int32Array(sh).fill(-1);
+    for(const p of best){const y=Math.floor(p/sw),x=p%sw;lo[y]=Math.min(lo[y],x);hi[y]=Math.max(hi[y],x);}
+    const rows=Array.from({length:sh},(_,y)=>hi[y]>=lo[y]+1?{y:(y+.5)/sh,left:lo[y]/sw,right:(hi[y]+1)/sw}:null).filter(Boolean);
+    if(!rows.length)return null;
+    return {rows,masked:!!data};
+  }
+  function containPose(iw,ih,center=iw/2,eyesY=null) {
+    const scale=Math.min(W*.96/(2*Math.max(center,iw-center)),H*.96/ih);
+    const low=H*.02,high=H*.98-ih*scale;
+    const oy=eyesY===null?(H-ih*scale)/2:clamp(H*target.eyesY-eyesY*scale,low,high);
+    return {pose:{scale,angle:0,x:W/2+(iw/2-center)*scale,y:oy+ih*scale/2},fallback:true};
+  }
+  function bodyBounds(points, outline, iw, ih, eyes, f) {
+    if(!points||points.length<23||!outline?.rows?.length)return null;
+    const ok=(i,min=.30)=>{
       const p=points[i];
-      return p && Number.isFinite(p.x) && Number.isFinite(p.y) &&
-        (p.visibility??1)>=min && (p.presence??1)>=min &&
-        p.x>=-.03 && p.x<=1.03 && p.y>=-.03 && p.y<=1.03;
+      return p&&Number.isFinite(p.x)&&Number.isFinite(p.y)&&(p.visibility??1)>=min&&(p.presence??1)>=min&&p.x>=-.04&&p.x<=1.04&&p.y>=-.04&&p.y<=1.04;
     };
     const at=i=>({x:points[i].x*iw,y:points[i].y*ih});
-    if(!usable(11,.45)||!usable(12,.45)) return null;
-    const shoulders=[at(11),at(12)];
-    const left=Math.min(shoulders[0].x,shoulders[1].x);
-    const right=Math.max(shoulders[0].x,shoulders[1].x);
-    const shoulderWidth=right-left;
-    const shoulderY=(shoulders[0].y+shoulders[1].y)/2;
-    if(shoulderWidth<eyeToChin*.65) return null;
+    if(!ok(13)||!ok(14))return null;
+    const elbows=[at(13),at(14)];
+    const elbowRows=outline.rows.filter(r=>elbows.some(e=>Math.abs(r.y*ih-e.y)<=f*.42));
+    if(!elbowRows.length)return null;
+    // Center between actual exterior sleeve contours in the elbow bands,
+    // not the facial center and not the skeletal elbow-center landmarks.
+    const el=Math.min(...elbowRows.map(r=>r.left*iw)), er=Math.max(...elbowRows.map(r=>r.right*iw));
+    if(er-el<f*.65)return null;
+    const center=(el+er)/2;
+    const arms=[11,12,13,14,15,16,17,18,19,20,21,22].filter(i=>ok(i,.25)).map(at);
     const handPoints=[];
-    let incomplete=false, frontCount=0;
-    for(const [w, fingers] of [[15,[17,19,21]],[16,[18,20,22]]]){
-      if(!usable(w,.35)) continue;
-      const wrist=at(w);
-      if(wrist.x<left+shoulderWidth*.12 || wrist.x>right-shoulderWidth*.12 ||
-         wrist.y<shoulderY-eyeToChin*.22) continue;
-      // Keep this action limited to hands below/chest-level and within the
-      // shoulder span; a crossed-arm pose already fits if hands are visible.
-      frontCount++;
-      const candidates=fingers.filter(i=>usable(i,.25)).map(at)
-        .filter(p=>Math.hypot(p.x-wrist.x,p.y-wrist.y)<eyeToChin*1.65);
-      handPoints.push(wrist,...candidates);
-      if(candidates.length===0) handPoints.push({x:wrist.x,y:wrist.y+eyeToChin*.38});
-      if(candidates.length<2) incomplete=true;
+    let incomplete=false,inferredHands=false;
+    for(const [w,ids] of [[15,[17,19,21]],[16,[18,20,22]]]){
+      if(!ok(w,.28)){incomplete=true;continue;}
+      const wrist=at(w);handPoints.push(wrist);
+      const fingers=ids.filter(i=>ok(i,.25)).map(at).filter(p=>Math.hypot(p.x-wrist.x,p.y-wrist.y)<f*1.8);
+      handPoints.push(...fingers);
+      if(fingers.length<2){
+        inferredHands=true;
+        // Conservative estimate when wrists are visible but fingers overlap.
+        // Protect a larger vertical band instead of shrinking the hand itself.
+        const low=Math.max(wrist.y+(fingers.length?f*.60:f*1.25),...fingers.map(p=>p.y));
+        handPoints.push({x:wrist.x,y:low});
+      }
     }
-    if(!handPoints.length)return null;
-    const pad=eyeToChin*.10;
-    const bounds={left:Math.min(...handPoints.map(p=>p.x))-pad,
-      right:Math.max(...handPoints.map(p=>p.x))+pad,
-      bottom:Math.max(...handPoints.map(p=>p.y))+pad, frontCount,incomplete};
-    bounds.sourceClipped=bounds.bottom>ih||bounds.left<0||bounds.right>iw;
-    return bounds;
+    if(incomplete) return {center,incomplete:true,sourceClipped:el<=iw*.005||er>=iw*.995};
+    const all=[...arms,...handPoints];
+    const top=Math.min(outline.rows[0].y*ih-f*.06,...all.map(p=>p.y-f*.22));
+    const maxHand=Math.max(...handPoints.map(p=>p.y));
+    const bottom=Math.max(maxHand+f*.20,...elbows.map(p=>p.y+f*.32));
+    const upper=outline.rows.filter(r=>r.y*ih<=bottom+f*.05);
+    // Outline width protects shoulders, forearms and sleeves as well as elbows.
+    const left=Math.min(el,...upper.map(r=>r.left*iw),...all.map(p=>p.x-f*.12));
+    const right=Math.max(er,...upper.map(r=>r.right*iw),...all.map(p=>p.x+f*.12));
+    // If an arm contour touches the original raster edge, cropping cannot restore it.
+    const sourceClipped=left<=iw*.005||right>=iw*.995||top<0||bottom>ih;
+    return {center,left,right,top,bottom,sourceClipped,incomplete:false,inferredHands,el,er};
   }
-  function alignment(points, iw, ih, bodyPoints) {
-    const at = i => ({x:points[i].x*iw,y:points[i].y*ih});
-    const left = points[468] ? at(468) : midpoint(at(33),at(133));
-    const right = points[473] ? at(473) : midpoint(at(362),at(263));
-    const eyes = midpoint(left,right);
-    const chin = at(152);
-    const forehead = at(10);
-    // Auto alignment is translation + uniform zoom ONLY. Never deskew,
-    // stretch, warp, regenerate, or change the original pose.
-    const eyeToChin = chin.y-eyes.y;
-    if (!Number.isFinite(eyeToChin) || eyeToChin < Math.max(5, ih*.008)) throw new Error('Face orientation is unsuitable for automatic framing.');
-    const standardScale = (target.chinY-target.eyesY)*H/eyeToChin;
-    let scale=standardScale;
-    const bounds=frontHandBounds(bodyPoints,iw,ih,eyes,eyeToChin);
-    if(bounds){
-      // Preserve the original eye anchor. Reduce scale only as much as
-      // necessary to fit hands, leaving a little space under the fingers.
-      const deltaY=bounds.bottom-eyes.y;
-      const deltaL=eyes.x-bounds.left, deltaR=bounds.right-eyes.x;
-      if(deltaY>0)scale=Math.min(scale,(.975-target.eyesY)*H/deltaY);
-      if(deltaL>0)scale=Math.min(scale,(target.eyesX-.035)*W/deltaL);
-      if(deltaR>0)scale=Math.min(scale,(.965-target.eyesX)*W/deltaR);
+  function alignment(points, iw, ih, bodyPoints, outline) {
+    const at=i=>({x:points[i].x*iw,y:points[i].y*ih});
+    const eyes=midpoint(points[468]?at(468):midpoint(at(33),at(133)),points[473]?at(473):midpoint(at(362),at(263)));
+    const chin=at(152), f=chin.y-eyes.y;
+    if(!Number.isFinite(f)||f<Math.max(5,ih*.008))return containPose(iw,ih);
+    const b=bodyBounds(bodyPoints,outline,iw,ih,eyes,f);
+    if(!b||b.incomplete){
+      // Uncertain joints: safe fallback preserves the complete original raster.
+      return {...containPose(iw,ih,b?.center??iw/2,eyes.y),bounds:b};
     }
-    const p = {scale,angle:0,
-      x:W*target.eyesX-(eyes.x-iw/2)*scale,
-      y:H*target.eyesY-(eyes.y-ih/2)*scale};
-    const crownEstimate=H*target.eyesY + (forehead.y-eyes.y)*scale*1.7;
-    return {pose:p,crownEstimate,protectedHands:!!bounds,zoomedOut:scale<standardScale*.999,bounds};
+    const center=b.center;
+    if(b.inferredHands&&b.bottom>ih)return {...containPose(iw,ih,center,eyes.y),bounds:b};
+    const standardScale=(target.chinY-target.eyesY)*H/f;
+    const scale=Math.min(standardScale,
+      W*.95/(2*Math.max(center-b.left,b.right-center)),
+      H*.95/(b.bottom-b.top));
+    if(!Number.isFinite(scale)||scale<=0)return containPose(iw,ih,center,eyes.y);
+    // Honor the original eye-height reference only when the protected bounds fit.
+    const minY=H*.025-b.top*scale, maxY=H*.975-b.bottom*scale;
+    const oy=clamp(H*target.eyesY-eyes.y*scale,minY,Math.max(minY,maxY));
+    return {pose:{scale,angle:0,x:W/2+(iw/2-center)*scale,y:oy+ih*scale/2},
+      bounds:b,fallback:false,zoomedOut:scale<standardScale*.999};
   }
   function outsideSource(x,y) {
     const p = rotate({x:(x-pose.x)/pose.scale,y:(y-pose.y)/pose.scale},-rad(pose.angle));
@@ -187,7 +239,7 @@
     if (!image) return;
     const v = version, op=++operation, subject=image;
     busy=true;mode='auto';sync();
-    note('Loading face detection / aligning portrait… First use may take a moment.');
+    note('V4 · Loading face and body alignment… First use may take a moment.');
     try {
       let result=foundFace;
       // Downscale analysis only. The exported image still uses original pixels.
@@ -210,14 +262,20 @@
       if(v!==version||op!==operation)return;
       if(!result.length) throw new Error('No face detected. Please use a clear portrait or adjust manually.');
       if(result.length!==1) throw new Error('More than one face detected. Please import a portrait of one person.');
-      let body=foundBody, bodyError=false;
+      let body=foundBody, outline=foundOutline, bodyError=false;
       if(!body){
-        note('Checking pose and hand position…');
+        note('V4 · Checking body outline, elbows and hands…');
         try {
           const detector=await loadPoseModel();
           if(v!==version||op!==operation)return;
-          body=detector.detect(analysisImage()).landmarks;
-          foundBody=body;
+          const sample=analysisImage();
+          const detection=detector.detect(sample);
+          try{
+            body=detection.landmarks;
+            outline=readOutline(detection.segmentationMasks?.[0],sample);
+            foundBody=body;foundOutline=outline;
+          }finally{if(typeof detection.close==='function')detection.close();
+            else detection.segmentationMasks?.forEach(m=>m.close?.());}
         } catch(err){
           if(v!==version||op!==operation)return;
           bodyError=true;
@@ -225,19 +283,16 @@
         }
       }
       if(v!==version||op!==operation)return;
-      const aligned=alignment(result[0],subject.naturalWidth,subject.naturalHeight,body?.[0]);
+      const aligned=alignment(result[0],subject.naturalWidth,subject.naturalHeight,body?.[0],outline);
       pose=aligned.pose;baseScale=pose.scale;
-      const warning=outsideSource(W*.5,H*.97) || outsideSource(W*.5,H*.01);
-      const crownWarning=aligned.crownEstimate < -H*.02;
-      note((aligned.zoomedOut?'Auto aligned — zoom adjusted to keep the front hands in frame.':'Auto aligned — original proportions and angle preserved (0°).')+
-        (bodyError||!body?.length?' Pose not detected; please check that both hands are visible.':!aligned.protectedHands?' Review hand visibility before downloading.':'')+
-        (aligned.bounds?.incomplete?' Some fingers could not be detected; please review their position.':'')+
-        (aligned.bounds?.sourceClipped?' The original may already cut off a hand; use a wider original photo.':'')+
-        (warning?' The original image may not cover the full frame; expand it or adjust manually.':'')+
-        (crownWarning?' Check that the top of the hair is not cropped.':''));
+      note((aligned.fallback?'V4 · Safe fit: full original retained because elbows or hands could not be verified. Review the framing manually.':'V4 · Body centered between outer elbow edges. Hands, elbows and head protected; original angle 0°.')+
+        (aligned.bounds?.inferredHands?' Some fingertips overlap; review the extra hand clearance.':'')+
+        (aligned.bounds?.sourceClipped?' The original may already cut off an arm, hand or hair. Please check the source photo.':'')+
+        (bodyError?' Pose detection unavailable. Check internet connection and retry.':''));
     }catch(err){
       if(v!==version||op!==operation)return;
       mode='manual';
+      if(image){resetFit();}
       console.warn('Automatic alignment:',err);
       note(/face detected|portrait of one|orientation/i.test(err.message||'')?err.message:'Auto alignment is unavailable. Check your internet connection and try again, or use manual crop.');
     }finally{if(v===version&&op===operation){busy=false;render();}}
@@ -245,7 +300,7 @@
   async function accept(file) {
     if(!file)return;
     if(!/^(image\/(jpeg|png|webp))$/i.test(file.type) && !/\.(jpe?g|png|webp)$/i.test(file.name)){note('Please select a JPG, PNG or WebP image.');return;}
-    const v=++version;++operation;busy=false;foundFace=null;foundBody=null;
+    const v=++version;++operation;busy=false;foundFace=null;foundBody=null;foundOutline=null;
     const url=URL.createObjectURL(file), img=new Image();
     try{
       img.src=url;await img.decode();
