@@ -15,7 +15,7 @@
   const rotate = (p, a) => ({x: p.x * Math.cos(a) - p.y * Math.sin(a), y: p.x * Math.sin(a) + p.y * Math.cos(a)});
   const midpoint = (a,b) => ({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
   const note = s => { ui.note.textContent = s; };
-  const defaultNote = 'V4 · Body-centered alignment. Import a portrait to begin.';
+  const defaultNote = 'V5 · Standard edge-to-edge portrait alignment. Import a portrait to begin.';
   let image = null, filename = 'portrait', version = 0, operation = 0;
   let pose = { x:W/2, y:H/2, scale:1, angle:0 }, baseScale = 1;
   let mode = 'manual', busy = false, modelPromise = null, drag = null;
@@ -71,7 +71,7 @@
     mode = 'manual';
   }
   function resetFit() {
-    baseScale = Math.min(W/image.naturalWidth,H/image.naturalHeight);
+    baseScale = Math.max(W/image.naturalWidth,H/image.naturalHeight);
     pose = {x:W/2,y:H/2,scale:baseScale,angle:0};
     mode = 'manual';
   }
@@ -157,79 +157,94 @@
     if(!rows.length)return null;
     return {rows,masked:!!data};
   }
-  function containPose(iw,ih,center=iw/2,eyesY=null) {
-    const scale=Math.min(W*.96/(2*Math.max(center,iw-center)),H*.96/ih);
-    const low=H*.02,high=H*.98-ih*scale;
-    const oy=eyesY===null?(H-ih*scale)/2:clamp(H*target.eyesY-eyesY*scale,low,high);
-    return {pose:{scale,angle:0,x:W/2+(iw/2-center)*scale,y:oy+ih*scale/2},fallback:true};
+  // Fill the canvas with original source pixels at every auto-alignment.
+  // Clamp translation so a light/grey studio backdrop never gains a white frame.
+  function axisOffset(dim,source,scale,preferred,min=null,max=null,before=0,after=0) {
+    const coverLow=Math.min(0,dim-source*scale), coverHigh=0;
+    if(min===null||max===null)return {offset:clamp(preferred,coverLow,coverHigh),limited:false};
+    const safeLow=before-min*scale, safeHigh=dim-after-max*scale;
+    const low=Math.max(coverLow,safeLow),high=Math.min(coverHigh,safeHigh);
+    if(low<=high)return {offset:clamp(preferred,low,high),limited:false};
+    return {offset:clamp(clamp(preferred,Math.min(safeLow,safeHigh),Math.max(safeLow,safeHigh)),coverLow,coverHigh),limited:true};
   }
-  function bodyBounds(points, outline, iw, ih, eyes, f) {
-    if(!points||points.length<23||!outline?.rows?.length)return null;
-    const ok=(i,min=.30)=>{
+  function coverPose(iw,ih,center=iw/2,eyesY=null,desiredScale=0,b=null) {
+    const cover=Math.max(W/iw,H/ih);
+    const scale=Math.max(cover,desiredScale);
+    const px=W/2-center*scale,py=eyesY===null?(H-ih*scale)/2:H*target.eyesY-eyesY*scale;
+    const x=axisOffset(W,iw,scale,px,b?.left??null,b?.right??null,W*.005,W*.005);
+    const y=axisOffset(H,ih,scale,py,b?.top??null,b?.bottom??null,H*.008,H*.012);
+    return {pose:{scale,angle:0,x:x.offset+iw*scale/2,y:y.offset+ih*scale/2},
+      limited:x.limited||y.limited};
+  }
+  function bodyBounds(points, outline, iw,ih, eyes, f) {
+    if(!points||points.length<23)return null;
+    const ok=(i,min=.28)=>{
       const p=points[i];
       return p&&Number.isFinite(p.x)&&Number.isFinite(p.y)&&(p.visibility??1)>=min&&(p.presence??1)>=min&&p.x>=-.04&&p.x<=1.04&&p.y>=-.04&&p.y<=1.04;
     };
     const at=i=>({x:points[i].x*iw,y:points[i].y*ih});
-    if(!ok(13)||!ok(14))return null;
-    const elbows=[at(13),at(14)];
-    const elbowRows=outline.rows.filter(r=>elbows.some(e=>Math.abs(r.y*ih-e.y)<=f*.42));
-    if(!elbowRows.length)return null;
-    // Center between actual exterior sleeve contours in the elbow bands,
-    // not the facial center and not the skeletal elbow-center landmarks.
-    const el=Math.min(...elbowRows.map(r=>r.left*iw)), er=Math.max(...elbowRows.map(r=>r.right*iw));
-    if(er-el<f*.65)return null;
+    if(!ok(13)||!ok(14)||!ok(11)||!ok(12))return null;
+    const elbows=[at(13),at(14)], shoulderY=(at(11).y+at(12).y)/2;
+    const elbowY=(elbows[0].y+elbows[1].y)/2;
+    const elbowRows=(outline?.rows??[]).filter(r=>elbows.some(e=>Math.abs(r.y*ih-e.y)<=f*.35));
+    const el=elbowRows.length?Math.min(...elbowRows.map(r=>r.left*iw)):Math.min(...elbows.map(p=>p.x))-f*.25;
+    const er=elbowRows.length?Math.max(...elbowRows.map(r=>r.right*iw)):Math.max(...elbows.map(p=>p.x))+f*.25;
     const center=(el+er)/2;
-    const arms=[11,12,13,14,15,16,17,18,19,20,21,22].filter(i=>ok(i,.25)).map(at);
-    const handPoints=[];
-    let incomplete=false,inferredHands=false;
+    if(!Number.isFinite(center)||er-el<f*.65)return null;
+    const wrists=[15,16].filter(i=>ok(i)).map(at);
+    const wristY=wrists.length?wrists.reduce((a,p)=>a+p.y,0)/wrists.length:0;
+    // Crossed arms have wrists higher than the elbow line. For a front/relaxed
+    // pose with hands at the waist or below, only then enable the safety zoom.
+    const straight=wrists.length>0&&wristY>shoulderY+f*.55&&
+      (wrists.length===2?wristY>elbowY-f*.03:wristY>elbowY+f*.15);
+    const info={center,el,er,straight,incomplete:wrists.length<2,
+      sourceClipped:el<=iw*.004||er>=iw*.996};
+    if(!straight)return info;
+    const handPoints=[], arms=[11,12,13,14,15,16,17,18,19,20,21,22].filter(i=>ok(i,.22)).map(at);
     for(const [w,ids] of [[15,[17,19,21]],[16,[18,20,22]]]){
-      if(!ok(w,.28)){incomplete=true;continue;}
-      const wrist=at(w);handPoints.push(wrist);
-      const fingers=ids.filter(i=>ok(i,.25)).map(at).filter(p=>Math.hypot(p.x-wrist.x,p.y-wrist.y)<f*1.8);
-      handPoints.push(...fingers);
+      if(!ok(w)){continue;}
+      const wrist=at(w), fingers=ids.filter(i=>ok(i,.22)).map(at)
+        .filter(p=>Math.hypot(p.x-wrist.x,p.y-wrist.y)<f*1.65);
+      handPoints.push(wrist,...fingers);
       if(fingers.length<2){
-        inferredHands=true;
-        // Conservative estimate when wrists are visible but fingers overlap.
-        // Protect a larger vertical band instead of shrinking the hand itself.
-        const low=Math.max(wrist.y+(fingers.length?f*.60:f*1.25),...fingers.map(p=>p.y));
-        handPoints.push({x:wrist.x,y:low});
+        info.incomplete=true;
+        // Small clearance, not an estimated full-length limb.
+        if(!fingers.length)handPoints.push({x:wrist.x,y:wrist.y+f*.42});
       }
     }
-    if(incomplete) return {center,incomplete:true,sourceClipped:el<=iw*.005||er>=iw*.995};
-    const all=[...arms,...handPoints];
-    const top=Math.min(outline.rows[0].y*ih-f*.06,...all.map(p=>p.y-f*.22));
-    const maxHand=Math.max(...handPoints.map(p=>p.y));
-    const bottom=Math.max(maxHand+f*.20,...elbows.map(p=>p.y+f*.32));
-    const upper=outline.rows.filter(r=>r.y*ih<=bottom+f*.05);
-    // Outline width protects shoulders, forearms and sleeves as well as elbows.
-    const left=Math.min(el,...upper.map(r=>r.left*iw),...all.map(p=>p.x-f*.12));
-    const right=Math.max(er,...upper.map(r=>r.right*iw),...all.map(p=>p.x+f*.12));
-    // If an arm contour touches the original raster edge, cropping cannot restore it.
-    const sourceClipped=left<=iw*.005||right>=iw*.995||top<0||bottom>ih;
-    return {center,left,right,top,bottom,sourceClipped,incomplete:false,inferredHands,el,er};
+    const headTop=outline?.rows?.[0]?.y*ih;
+    const crown=Number.isFinite(headTop)?headTop:eyes.y-f*.99;
+    const top=Math.max(0,Math.min(crown,...arms.map(p=>p.y-f*.10)));
+    const rawBottom=Math.max(...handPoints.map(p=>p.y+f*.10),...elbows.map(p=>p.y+f*.25));
+    const bottom=Math.min(ih,rawBottom);
+    const upper=(outline?.rows??[]).filter(r=>r.y*ih>=top&&r.y*ih<=bottom);
+    const left=Math.max(0,Math.min(el,...upper.map(r=>r.left*iw),...arms.map(p=>p.x-f*.04)));
+    const right=Math.min(iw,Math.max(er,...upper.map(r=>r.right*iw),...arms.map(p=>p.x+f*.04)));
+    return {...info,left,right,top,bottom,
+      sourceClipped:info.sourceClipped||left<=iw*.003||right>=iw*.997||rawBottom>ih||crown<0};
   }
   function alignment(points, iw, ih, bodyPoints, outline) {
     const at=i=>({x:points[i].x*iw,y:points[i].y*ih});
     const eyes=midpoint(points[468]?at(468):midpoint(at(33),at(133)),points[473]?at(473):midpoint(at(362),at(263)));
     const chin=at(152), f=chin.y-eyes.y;
-    if(!Number.isFinite(f)||f<Math.max(5,ih*.008))return containPose(iw,ih);
+    if(!Number.isFinite(f)||f<Math.max(5,ih*.008))return {...coverPose(iw,ih),fallback:true};
+    const standard=(target.chinY-target.eyesY)*H/f;
+    const cover=Math.max(W/iw,H/ih);
+    const base=Math.max(cover,standard);
     const b=bodyBounds(bodyPoints,outline,iw,ih,eyes,f);
-    if(!b||b.incomplete){
-      // Uncertain joints: safe fallback preserves the complete original raster.
-      return {...containPose(iw,ih,b?.center??iw/2,eyes.y),bounds:b};
-    }
-    const center=b.center;
-    if(b.inferredHands&&b.bottom>ih)return {...containPose(iw,ih,center,eyes.y),bounds:b};
-    const standardScale=(target.chinY-target.eyesY)*H/f;
-    const scale=Math.min(standardScale,
-      W*.95/(2*Math.max(center-b.left,b.right-center)),
-      H*.95/(b.bottom-b.top));
-    if(!Number.isFinite(scale)||scale<=0)return containPose(iw,ih,center,eyes.y);
-    // Honor the original eye-height reference only when the protected bounds fit.
-    const minY=H*.025-b.top*scale, maxY=H*.975-b.bottom*scale;
-    const oy=clamp(H*target.eyesY-eyes.y*scale,minY,Math.max(minY,maxY));
-    return {pose:{scale,angle:0,x:W/2+(iw/2-center)*scale,y:oy+ih*scale/2},
-      bounds:b,fallback:false,zoomedOut:scale<standardScale*.999};
+    // Keep the standard face/portrait scale for crossed arms. Body center may
+    // still replace face center when both elbow contours are reliably detected.
+    const center=b?.center??eyes.x;
+    if(!b?.straight)return {...coverPose(iw,ih,center,eyes.y,base),bounds:b,fallback:!b,standard:true};
+    // Only straight/low-hands poses get a minimal zoom-out. The image itself
+    // must keep covering every canvas edge, even if the source is too tight.
+    const widthLimit=W*.99/(2*Math.max(center-b.left,b.right-center));
+    const heightLimit=H*.98/Math.max(1,b.bottom-b.top);
+    const desired=Math.min(base,widthLimit,heightLimit);
+    const scale=Math.max(cover,desired);
+    const result=coverPose(iw,ih,center,eyes.y,scale,b);
+    return {...result,bounds:b,fallback:false,standard:false,
+      zoomedOut:scale<base*.999, limited:result.limited||desired<cover-1e-6};
   }
   function outsideSource(x,y) {
     const p = rotate({x:(x-pose.x)/pose.scale,y:(y-pose.y)/pose.scale},-rad(pose.angle));
@@ -239,7 +254,7 @@
     if (!image) return;
     const v = version, op=++operation, subject=image;
     busy=true;mode='auto';sync();
-    note('V4 · Loading face and body alignment… First use may take a moment.');
+    note('V5 · Loading standard crop and pose detection… First use may take a moment.');
     try {
       let result=foundFace;
       // Downscale analysis only. The exported image still uses original pixels.
@@ -264,7 +279,7 @@
       if(result.length!==1) throw new Error('More than one face detected. Please import a portrait of one person.');
       let body=foundBody, outline=foundOutline, bodyError=false;
       if(!body){
-        note('V4 · Checking body outline, elbows and hands…');
+        note('V5 · Checking hands and elbows…');
         try {
           const detector=await loadPoseModel();
           if(v!==version||op!==operation)return;
@@ -285,10 +300,13 @@
       if(v!==version||op!==operation)return;
       const aligned=alignment(result[0],subject.naturalWidth,subject.naturalHeight,body?.[0],outline);
       pose=aligned.pose;baseScale=pose.scale;
-      note((aligned.fallback?'V4 · Safe fit: full original retained because elbows or hands could not be verified. Review the framing manually.':'V4 · Body centered between outer elbow edges. Hands, elbows and head protected; original angle 0°.')+
-        (aligned.bounds?.inferredHands?' Some fingertips overlap; review the extra hand clearance.':'')+
-        (aligned.bounds?.sourceClipped?' The original may already cut off an arm, hand or hair. Please check the source photo.':'')+
-        (bodyError?' Pose detection unavailable. Check internet connection and retry.':''));
+      note((aligned.fallback?'V5 · Standard edge-to-edge crop. Review hand placement.':
+        aligned.zoomedOut?'V5 · Standard crop, adjusted only enough for hands and elbows.':
+        'V5 · Standard edge-to-edge crop. Original angle 0°.')+
+        (aligned.limited?' Tight source: full hand/elbow clearance and edge-to-edge crop may conflict. Review manually.':'')+
+        (aligned.bounds?.straight&&aligned.bounds?.incomplete?' Some fingers are uncertain; check hand visibility.':'')+
+        (aligned.bounds?.sourceClipped?' The original may already crop an arm or hand.':'')+
+        (bodyError?' Pose detection unavailable. Retry Auto align if needed.':''));
     }catch(err){
       if(v!==version||op!==operation)return;
       mode='manual';
